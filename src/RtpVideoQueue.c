@@ -573,8 +573,11 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     }
 
 #ifndef LC_FUZZING
-    if (isBefore16(nvPacket->frameIndex, queue->currentFrameNumber)) {
-        // Reject frames behind our current frame number
+    if (isBefore16(nvPacket->frameIndex, queue->currentFrameNumber) ||
+        queue->currentFrameNumber > nvPacket->frameIndex) {
+        // Reject frames behind our current frame number. The 32-bit comparison
+        // also catches large backwards jumps that the 16-bit modular check
+        // treats as forward progress.
         return RTPF_RET_REJECTED;
     }
 #endif
@@ -672,7 +675,11 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         // The check here looks weird, but that's because we increment the frame number
         // after successfully processing a frame.
         if (queue->currentFrameNumber != nvPacket->frameIndex) {
-            LC_ASSERT_VT(queue->currentFrameNumber < nvPacket->frameIndex);
+            if (queue->currentFrameNumber >= nvPacket->frameIndex) {
+                // Defensive: the early 32-bit check above should already have
+                // rejected this frame. Never let a stale frame abort the stream.
+                return RTPF_RET_REJECTED;
+            }
 
             // If the frame immediately preceding this one was lost, we may have already
             // reported it using our speculative RFI logic. Don't report it again.

@@ -71,7 +71,6 @@ static void validateFecBlockState(PRTP_AUDIO_QUEUE queue) {
     }
 
     uint16_t lastSeqNum = lastBlock->fecHeader.baseSequenceNumber;
-    uint32_t lastTs = lastBlock->fecHeader.baseTimestamp;
 
     // The head should not have a previous entry
     LC_ASSERT(lastBlock->prev == NULL);
@@ -84,14 +83,11 @@ static void validateFecBlockState(PRTP_AUDIO_QUEUE queue) {
 
     PRTPA_FEC_BLOCK block = lastBlock->next;
     while (block != NULL) {
-        // Ensure the list is sorted correctly
+        // Ensure the list is sorted correctly. Host-provided values like
+        // timestamps, block size, payload type and SSRC are validated when
+        // packets are queued and must not abort debug builds if a host
+        // violates them.
         LC_ASSERT(isBefore16(lastSeqNum, block->fecHeader.baseSequenceNumber));
-        LC_ASSERT_VT(isBefore32(lastTs, block->fecHeader.baseTimestamp));
-
-        // Ensure entry invariants are satisfied
-        LC_ASSERT_VT(block->blockSize == lastBlock->blockSize);
-        LC_ASSERT_VT(block->fecHeader.payloadType == lastBlock->fecHeader.payloadType);
-        LC_ASSERT_VT(block->fecHeader.ssrc == lastBlock->fecHeader.ssrc);
 
         // Ensure the list itself is consistent
         LC_ASSERT(block->prev == lastBlock);
@@ -264,7 +260,6 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
             Limelog("Invalid FEC block base sequence number (got %u, expected %u)\n",
                     fecBlockBaseSeqNum, (fecBlockBaseSeqNum / RTPA_DATA_SHARDS) * RTPA_DATA_SHARDS);
             Limelog("Audio FEC has been disabled due to an incompatibility with your host's old software!\n");
-            LC_ASSERT_VT(fecBlockBaseSeqNum % RTPA_DATA_SHARDS == 0);
             queue->incompatibleServer = true;
             return NULL;
         }
@@ -295,10 +290,18 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
     PRTPA_FEC_BLOCK existingBlock = queue->blockHead;
     while (existingBlock != NULL) {
         if (existingBlock->fecHeader.baseSequenceNumber == fecBlockBaseSeqNum) {
-            // The FEC header data should match for all packets
-            LC_ASSERT_VT(existingBlock->fecHeader.payloadType == fecBlockPayloadType);
-            LC_ASSERT_VT(existingBlock->fecHeader.baseTimestamp == fecBlockBaseTs);
-            LC_ASSERT_VT(existingBlock->fecHeader.ssrc == fecBlockSsrc);
+            // The FEC header data should match for all packets. Some hosts
+            // (notably Sunshine) can send inconsistent headers after a stream
+            // reconfiguration or under heavy packet reordering. Disable audio
+            // FEC instead of aborting the stream in debug builds.
+            if (existingBlock->fecHeader.payloadType != fecBlockPayloadType ||
+                existingBlock->fecHeader.baseTimestamp != fecBlockBaseTs ||
+                existingBlock->fecHeader.ssrc != fecBlockSsrc) {
+                Limelog("Audio FEC header mismatch for block %u\n", fecBlockBaseSeqNum);
+                Limelog("Audio FEC has been disabled due to a host protocol inconsistency!\n");
+                queue->incompatibleServer = true;
+                return NULL;
+            }
 
             // The block size must match in order to safely copy shards into it
             if (existingBlock->blockSize != blockSize) {
@@ -306,7 +309,6 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
                 // constant size for audio packets.
                 Limelog("Audio block size mismatch (got %u, expected %u)\n", blockSize, existingBlock->blockSize);
                 Limelog("Audio FEC has been disabled due to an incompatibility with your host's old software!\n");
-                LC_ASSERT_VT(existingBlock->blockSize == blockSize);
                 queue->incompatibleServer = true;
                 return NULL;
             }
